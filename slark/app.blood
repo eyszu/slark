@@ -1,0 +1,228 @@
+/// Routing and middleware. Everything here is pure, so `app.inject` tests it without a socket.
+namespace slark
+
+@derive(Copy)
+pub enum Kind {
+    Use
+    Route
+    Error
+}
+
+pub struct Layer<S> {
+    kind: Kind
+    /// Empty matches every method.
+    method: str
+    pattern: str
+    handler: fn(mut Request, mut Response, mut S)
+}
+
+/// An application, or a router to `mount` in one. `state` is handed to every handler, since a
+/// stored Blood function can't capture variables.
+pub struct App<S> {
+    state: S
+    layers: Vec<Layer<S>> = []
+    limits: Limits = Limits {}
+    /// Largest request body, in bytes. A longer one is answered with `413`.
+    max_body: u64 = 10485760
+}
+
+/// Like `express()`.
+pub fn new<S>(move state: S) -> App<S> { App { state } }
+
+priv fn add<S>(mut a: App<S>, kind: Kind, method: str, pattern: str, handler: fn(mut Request, mut Response, mut S)) {
+    a.layers.push(Layer { kind, method: method.clone(), pattern: pattern.clone(), handler })
+}
+
+/// Middleware for every request.
+pub fn App.use<S>(mut a: App<S>, handler: fn(mut Request, mut Response, mut S)) {
+    add(mut a, .Use, "", "/", handler)
+}
+
+/// Middleware for requests at or under `prefix`.
+pub fn App.use_at<S>(mut a: App<S>, prefix: str, handler: fn(mut Request, mut Response, mut S)) {
+    add(mut a, .Use, "", prefix, handler)
+}
+
+pub fn App.get<S>(mut a: App<S>, path: str, handler: fn(mut Request, mut Response, mut S)) {
+    add(mut a, .Route, "GET", path, handler)
+}
+
+pub fn App.post<S>(mut a: App<S>, path: str, handler: fn(mut Request, mut Response, mut S)) {
+    add(mut a, .Route, "POST", path, handler)
+}
+
+pub fn App.put<S>(mut a: App<S>, path: str, handler: fn(mut Request, mut Response, mut S)) {
+    add(mut a, .Route, "PUT", path, handler)
+}
+
+pub fn App.patch<S>(mut a: App<S>, path: str, handler: fn(mut Request, mut Response, mut S)) {
+    add(mut a, .Route, "PATCH", path, handler)
+}
+
+pub fn App.delete<S>(mut a: App<S>, path: str, handler: fn(mut Request, mut Response, mut S)) {
+    add(mut a, .Route, "DELETE", path, handler)
+}
+
+pub fn App.all<S>(mut a: App<S>, path: str, handler: fn(mut Request, mut Response, mut S)) {
+    add(mut a, .Route, "", path, handler)
+}
+
+/// Runs after `res.fail`. The message is in `res.error` and the status in `res.code`.
+pub fn App.on_error<S>(mut a: App<S>, handler: fn(mut Request, mut Response, mut S)) {
+    add(mut a, .Error, "", "/", handler)
+}
+
+priv fn join_path(prefix: str, path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for seg in prefix.split("/") {
+        if seg.len() > 0 {
+            out.push_byte('/')
+            out.push_str(seg)
+        }
+    }
+    for seg in path.split("/") {
+        if seg.len() > 0 {
+            out.push_byte('/')
+            out.push_str(seg)
+        }
+    }
+    if out.len() == 0 { return "/" }
+    out.to_str() ?? "/"
+}
+
+/// Adds a router's layers under `prefix`, like `app.use("/api", router)`. The router's own
+/// `state` and limits are not used.
+pub fn App.mount<S>(mut a: App<S>, prefix: str, router: App<S>) {
+    for i in 0..router.layers.len() {
+        let kind = router.layers[i].kind
+        let pattern = join_path(prefix, router.layers[i].pattern)
+        let handler = router.layers[i].handler
+        add(mut a, kind, router.layers[i].method, pattern, handler)
+    }
+}
+
+priv fn segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in path.split("/") {
+        if seg.len() > 0 { out.push(seg.clone()) }
+    }
+    out
+}
+
+/// Whether `path` matches `pattern`, filling `params`. `:name` takes one segment, a final `*`
+/// takes the rest, and `prefix_only` lets the path go deeper than the pattern.
+pub fn match_path(pattern: str, path: str, prefix_only: bool, mut params: Vec<(str, str)>) -> bool {
+    let want = segments(pattern)
+    let got = segments(path)
+    for i in 0..want.len() {
+        if want[i] == "*" && i + 1 == want.len() {
+            let rest = std.bytes.Bytes.new()
+            for j in i..got.len() {
+                if j > i { rest.push_byte('/') }
+                rest.push_str(got[j])
+            }
+            params.push(("*", percent_decode(rest.to_str() ?? "")))
+            return true
+        }
+        if i >= got.len() { return false }
+        if want[i].starts_with(":") {
+            params.push((want[i][1..want[i].len()].clone(), percent_decode(got[i])))
+        } else if want[i] != got[i] {
+            return false
+        }
+    }
+    prefix_only || want.len() == got.len()
+}
+
+priv fn method_matches(want: str, got: str) -> bool {
+    want.len() == 0 || want == got || (want == "GET" && got == "HEAD")
+}
+
+/// Fills `req.queries`, and `req.fields` and `req.files` from a form body.
+priv fn parse_request(limits: Limits, mut req: Request, mut res: Response) {
+    req.queries = http.Form.parse(req.query_string)
+    let .Some(kind) = req.header("content-type") else { return }
+    let cut = try { kind.find(";")? } catch { NotFound { .. } => kind.len() }
+    let media = kind[0..cut].trim()
+    if std.text.eq_ignore_ascii_case(media, "application/x-www-form-urlencoded") {
+        req.fields = http.Form.parse(req.text())
+    } else if std.text.eq_ignore_ascii_case(media, "multipart/form-data") {
+        let .Some(boundary) = boundary_of(kind) else {
+            res.fail(400, "multipart: missing or invalid boundary")
+            return
+        }
+        try {
+            let parsed = parse_multipart(req.raw.view_of(), boundary, limits)?
+            req.fields = parsed.fields.clone()
+            req.files = parsed.files.clone()
+        } catch {
+            MultipartError { status, message } => res.fail(status, message),
+        }
+    }
+}
+
+/// Runs the matching layers for one request, in the order they were added.
+pub fn App.handle<S>(mut a: App<S>, mut req: Request) -> Response {
+    let res = Response {}
+    parse_request(a.limits, mut req, mut res)
+    for i in 0..a.layers.len() {
+        if res.finished { break }
+        let failing = res.error.len() > 0
+        let wanted = match a.layers[i].kind {
+            .Error => failing,
+            .Use => !failing,
+            .Route => !failing,
+        }
+        if !wanted { continue }
+        if !method_matches(a.layers[i].method, req.method) { continue }
+        let prefix_only = match a.layers[i].kind {
+            .Route => false,
+            .Use => true,
+            .Error => true,
+        }
+        let params: Vec<(str, str)> = []
+        if !match_path(a.layers[i].pattern, req.path, prefix_only, mut params) { continue }
+        req.params = params
+        res.passed = false
+        let handler = a.layers[i].handler
+        handler(mut req, mut res, mut a.state)
+        // A handler that neither answered, failed nor called next() is a bug.
+        if !res.finished && !res.passed && res.error.len() == 0 {
+            res.fail(500, "handler did not respond or call next()")
+        }
+    }
+    if !res.finished {
+        res.content_type = "text/plain; charset=utf-8"
+        if res.error.len() > 0 {
+            if res.code < 400 { res.code = 500 }
+            let message = res.error.clone()
+            res.send(message)
+        } else {
+            res.code = 404
+            res.send("Cannot ${req.method} ${req.path}")
+        }
+    }
+    res
+}
+
+/// Builds a `Request` from its parts. `target` is the path and optional `?query`.
+pub fn Request.build(method: str, target: str, move headers: Vec<(str, str)>, move raw: Vec<u8>) -> Request {
+    let cut = try { target.find("?")? } catch { NotFound { .. } => target.len() }
+    let query_string = if cut < target.len() { target[cut + 1..target.len()].clone() } else { "" }
+    Request {
+        method: method.clone(),
+        path: target[0..cut].clone(),
+        query_string,
+        headers,
+        raw,
+    }
+}
+
+/// Sends a request through the app with no socket, like supertest. Queued saves are returned in
+/// `res.saves` and not written. `max_body` applies to the server only.
+pub fn App.inject<S>(mut a: App<S>, method: str, target: str, content_type: str = "", body: str = "") -> Response {
+    let headers: Vec<(str, str)> = []
+    if content_type.len() > 0 { headers.push(("Content-Type", content_type.clone())) }
+    let req = Request.build(method, target, move headers, std.bytes.of_str(body))
+    a.handle(mut req)
+}

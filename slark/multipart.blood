@@ -1,0 +1,194 @@
+/// multipart/form-data (RFC 7578) over bytes already in memory. Pure: no I/O.
+namespace slark
+
+/// One uploaded file.
+pub struct File {
+    /// The form field's name.
+    field: str
+    /// The name the client sent. Untrusted: use `safe_name()` before putting it in a path.
+    filename: str
+    content_type: str
+    data: Vec<u8>
+}
+
+pub fn File.size(f: File) -> u64 { f.data.len() }
+
+/// The last path segment of `filename` with anything but ASCII letters, digits, `.`, `-` and `_`
+/// replaced by `_`, never empty and never starting with a dot, at most 100 bytes.
+pub fn File.safe_name(f: File) -> str { safe_filename(f.filename) }
+
+pub fn safe_filename(name: str) -> str {
+    let start: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '/' || c == '\\' { start = i + 1 }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..name.len() {
+        if out.len() >= 100 { break }
+        let c = name.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if plain || (c == '.' && out.len() > 0) { out.push_byte(c) } else { out.push_byte('_') }
+    }
+    if out.len() == 0 { return "upload" }
+    out.to_str() ?? "upload"
+}
+
+@derive(Copy)
+pub struct Limits {
+    /// Most parts (fields plus files) in one body.
+    max_parts: u64 = 100
+    /// Largest single file, in bytes.
+    max_file_size: u64 = 5242880
+    /// Largest non-file field, in bytes.
+    max_field_size: u64 = 65536
+    /// Largest header block of one part, in bytes.
+    max_part_header: u64 = 8192
+}
+
+/// Why a multipart body was refused. `status` is the answer to send.
+pub struct MultipartError {
+    status: u16
+    message: str
+}
+
+pub struct Multipart {
+    fields: Vec<(str, str)>
+    files: Vec<File>
+}
+
+priv fn refuse(status: u16, message: str) -> MultipartError {
+    MultipartError { status, message: message.clone() }
+}
+
+/// The value of parameter `name` in a header such as `form-data; name="a"; filename="b.txt"`.
+/// Quoted values may hold `;`, and `\"` or `\\` escapes.
+pub fn header_param(value: str, name: str) -> Option<str> {
+    let n = value.len()
+    let i: u64 = 0
+    // Skip the leading token (the media type or `form-data`).
+    while i < n && value.byte(i) != ';' { i += 1 }
+    while i < n {
+        while i < n && (value.byte(i) == ';' || value.byte(i) == ' ' || value.byte(i) == '\t') { i += 1 }
+        let key_start = i
+        while i < n && value.byte(i) != '=' && value.byte(i) != ';' { i += 1 }
+        let key = value[key_start..i].trim()
+        if i >= n || value.byte(i) == ';' { continue }
+        i += 1
+        let out = std.bytes.Bytes.new()
+        if i < n && value.byte(i) == '"' {
+            i += 1
+            while i < n && value.byte(i) != '"' {
+                if value.byte(i) == '\\' && i + 1 < n && (value.byte(i + 1) == '"' || value.byte(i + 1) == '\\') { i += 1 }
+                out.push_byte(value.byte(i))
+                i += 1
+            }
+            while i < n && value.byte(i) != ';' { i += 1 }
+        } else {
+            while i < n && value.byte(i) != ';' {
+                out.push_byte(value.byte(i))
+                i += 1
+            }
+        }
+        if std.text.eq_ignore_ascii_case(key, name) {
+            return .Some(std.text.from_utf8_lossy(out.view_of()))
+        }
+    }
+    .None
+}
+
+/// The boundary of a `multipart/form-data` content type, when it is 1 to 70 bytes long.
+pub fn boundary_of(content_type: str) -> Option<str> {
+    let .Some(b) = header_param(content_type, "boundary") else { return .None }
+    if b.len() == 0 || b.len() > 70 { return .None }
+    .Some(b)
+}
+
+priv fn has_at(body: [u8], at: u64, lit: str) -> bool {
+    if at + lit.len() > body.len() { return false }
+    for i in 0..lit.len() {
+        if body[at + i] != lit.byte(i) { return false }
+    }
+    true
+}
+
+/// Splits `body` into fields and files.
+pub fn parse_multipart(body: [u8], boundary: str, limits: Limits) -> Multipart fails { MultipartError } {
+    let n = body.len()
+    let delim = "--$boundary"
+    let between = "\r\n--$boundary"
+    let delim_bytes = std.bytes.of_str(delim)
+    let between_bytes = std.bytes.of_str(between)
+    let fields: Vec<(str, str)> = []
+    let files: Vec<File> = []
+
+    // The first delimiter opens the body, or follows a preamble and a CRLF.
+    let at: u64 = 0
+    if has_at(body, 0, delim) {
+        at = delim_bytes.len()
+    } else {
+        let found = std.bytes.find(body, 0, n, between_bytes.view_of())
+        if found >= n { fail refuse(400, "multipart: boundary not found") }
+        at = found + between_bytes.len()
+    }
+
+    let parts: u64 = 0
+    while true {
+        if has_at(body, at, "--") { return Multipart { fields, files } }
+        while at < n && (body[at] == ' ' || body[at] == '\t') { at += 1 }
+        if !has_at(body, at, "\r\n") { fail refuse(400, "multipart: malformed delimiter line") }
+        at += 2
+        parts += 1
+        if parts > limits.max_parts { fail refuse(413, "multipart: too many parts") }
+
+        let head_start = at
+        let head_end = at
+        while head_end < n && !has_at(body, head_end, "\r\n\r\n") {
+            head_end += 1
+            if head_end - head_start > limits.max_part_header { fail refuse(431, "multipart: part header too large") }
+        }
+        if head_end >= n { fail refuse(400, "multipart: part header not terminated") }
+
+        let data_start = head_end + 4
+        let data_end = std.bytes.find(body, data_start, n, between_bytes.view_of())
+        if data_end >= n { fail refuse(400, "multipart: missing closing boundary") }
+
+        let name: Option<str> = .None
+        let filename: Option<str> = .None
+        let part_type = "application/octet-stream"
+        let head = std.text.from_utf8_lossy(body[head_start..head_end])
+        for line in head.split("\r\n") {
+            let colon = try { line.find(":")? } catch { NotFound { .. } => continue }
+            let key = line[0..colon].trim()
+            let value = line[colon + 1..line.len()].trim()
+            if std.text.eq_ignore_ascii_case(key, "content-disposition") {
+                name = header_param(value, "name")
+                filename = header_param(value, "filename")
+            } else if std.text.eq_ignore_ascii_case(key, "content-type") {
+                part_type = value.clone()
+            }
+        }
+        let .Some(field) = name else { fail refuse(400, "multipart: part without a name") }
+
+        let size = data_end - data_start
+        if filename is .Some(file_name) {
+            if size > limits.max_file_size { fail refuse(413, "multipart: file too large") }
+            // A file input left empty arrives as an empty name and no bytes.
+            if file_name.len() > 0 || size > 0 {
+                let data: Vec<u8> = Vec.with_capacity(size)
+                for i in data_start..data_end { data.push(body[i]) }
+                files.push(File {
+                    field: field.clone(),
+                    filename: file_name.clone(),
+                    content_type: part_type.clone(),
+                    data,
+                })
+            }
+        } else {
+            if size > limits.max_field_size { fail refuse(413, "multipart: field too large") }
+            fields.push((field.clone(), std.text.from_utf8_lossy(body[data_start..data_end])))
+        }
+        at = data_end + between_bytes.len()
+    }
+    Multipart { fields, files }
+}

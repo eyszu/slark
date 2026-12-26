@@ -1,0 +1,8 @@
+/// slark: an Express-style web microframework for Blood, with multipart/form-data.
+Package {
+    name: "slark"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

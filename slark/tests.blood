@@ -1,0 +1,126 @@
+namespace slark
+
+fn t_ok(mut req: Request, mut res: Response, mut n: u64) {
+    n += 1
+    res.send("ok $n ${req.param("id") ?? "-"}")
+}
+
+fn t_pass(mut req: Request, mut res: Response, mut n: u64) {
+    req.set_local("seen", "yes")
+    res.next()
+}
+
+fn t_local(mut req: Request, mut res: Response, mut n: u64) {
+    res.send(req.local("seen") ?? "no")
+}
+
+fn t_silent(mut req: Request, mut res: Response, mut n: u64) {}
+
+fn t_field(mut req: Request, mut res: Response, mut n: u64) {
+    res.send("${req.field("a") ?? "?"}|${req.query("q") ?? "?"}")
+}
+
+fn t_files(mut req: Request, mut res: Response, mut n: u64) {
+    let text = req.field("title") ?? "?"
+    let count = req.files.len()
+    res.send("$text $count")
+}
+
+fn t_app() -> App<u64> {
+    let a = new(0)
+    a.use(t_pass)
+    a.get("/users/:id", t_ok)
+    a.get("/local", t_local)
+    a.get("/silent", t_silent)
+    a.post("/form", t_field)
+    a.post("/files", t_files)
+    a
+}
+
+test "route params, state and query order" {
+    let a = t_app()
+    assert a.inject("GET", "/users/a%20b").text() == "ok 1 a b"
+    assert a.inject("GET", "/users/7/").text() == "ok 2 7"
+    assert a.inject("HEAD", "/users/7").code == 200
+}
+
+test "middleware, 404 and a handler that does nothing" {
+    let a = t_app()
+    assert a.inject("GET", "/local").text() == "yes"
+    let missing = a.inject("GET", "/nope")
+    assert missing.code == 404
+    assert missing.text() == "Cannot GET /nope"
+    assert a.inject("GET", "/silent").code == 500
+    assert a.inject("DELETE", "/local").code == 404
+}
+
+test "mounted router and wildcard" {
+    let r: App<u64> = new(0)
+    r.get("/files/*", t_ok)
+    let a: App<u64> = new(0)
+    a.mount("/v1", r)
+    assert a.inject("GET", "/v1/files/x/y").code == 200
+    assert a.inject("GET", "/files/x").code == 404
+}
+
+test "urlencoded form" {
+    let a = t_app()
+    let res = a.inject("POST", "/form?q=hi+there", "application/x-www-form-urlencoded", "a=1%262")
+    assert res.text() == "1&2|hi there"
+}
+
+fn t_body(boundary: str) -> str {
+    "--$boundary\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhi\r\n--$boundary\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../a;b.txt\"\r\nContent-Type: text/plain\r\n\r\nline1\r\n--not-it\r\n\r\n--$boundary--\r\n"
+}
+
+test "multipart fields and files" {
+    let body = t_body("XyZ")
+    let m = parse_multipart(std.bytes.of_str(body).view_of(), "XyZ", Limits {})?
+    assert m.fields.len() == 1
+    assert m.fields[0].1 == "hi"
+    assert m.files.len() == 1
+    assert m.files[0].filename == "../a;b.txt"
+    assert m.files[0].safe_name() == "a_b.txt"
+    assert m.files[0].content_type == "text/plain"
+    assert std.text.from_utf8_lossy(m.files[0].data.view_of()) == "line1\r\n--not-it\r\n"
+}
+
+test "multipart through the app" {
+    let a = t_app()
+    let res = a.inject("POST", "/files", "multipart/form-data; boundary=\"XyZ\"", t_body("XyZ"))
+    assert res.text() == "hi 1"
+}
+
+fn t_refusal(body: str, limits: Limits) -> u16 {
+    try {
+        let _ = parse_multipart(std.bytes.of_str(body).view_of(), "B", limits)?
+        0
+    } catch {
+        MultipartError { status, .. } => status,
+    }
+}
+
+test "multipart refusals" {
+    let body = t_body("B")
+    assert t_refusal(body, Limits { max_parts: 1 }) == 413
+    assert t_refusal(body, Limits { max_file_size: 4 }) == 413
+    assert t_refusal(body, Limits { max_field_size: 1 }) == 413
+    assert t_refusal(body[0..body.len() - 20], Limits {}) == 400
+    assert t_refusal("garbage", Limits {}) == 400
+    assert t_refusal("--B\r\n\r\nx\r\n--B--\r\n", Limits {}) == 400
+    let a = t_app()
+    assert a.inject("POST", "/files", "multipart/form-data", "x").code == 400
+}
+
+test "safe filenames" {
+    assert safe_filename("..") == "_."
+    assert safe_filename("") == "upload"
+    assert safe_filename("C:\\dir\\my file.png") == "my_file.png"
+}
+
+test "limits are settable on the app" {
+    let a = t_app()
+    a.limits.max_file_size = 4
+    let res = a.inject("POST", "/files", "multipart/form-data; boundary=XyZ", t_body("XyZ"))
+    assert res.code == 413
+}

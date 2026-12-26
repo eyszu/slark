@@ -1,0 +1,91 @@
+/// The socket side: `pkg/http`'s non-blocking reactor feeds requests to the app.
+namespace slark
+
+priv struct Engine<S> {
+    app: App<S>
+    pending: Vec<Save> = []
+}
+
+priv fn header_pairs(block: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in block.split("\r\n") {
+        let colon = try { line.find(":")? } catch { NotFound { .. } => continue }
+        out.push((line[0..colon].clone(), line[colon + 1..line.len()].trim().clone()))
+    }
+    out
+}
+
+impl<S> http.Handler for Engine<S> {
+    fn check_head(mut h: Self, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        true
+    }
+
+    fn handle(mut h: Self, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let head: http.RequestHead = req.head
+        // `path` drops the scheme and host of an absolute-form target.
+        let path = http.path(rx, head)
+        let query = http.query_text(rx, head)
+        let target = if query.len() > 0 { "$path?$query" } else { path.clone() }
+        let lines_start = head.headers.off.to_u64()
+        let lines_end = lines_start + head.headers.len.to_u64()
+        let headers = header_pairs(std.text.from_utf8_lossy(rx[lines_start..lines_end]))
+        let body_start = req.body.off.to_u64()
+        let body_end = body_start + req.body.len.to_u64()
+        let raw: Vec<u8> = Vec.with_capacity(body_end - body_start)
+        for i in body_start..body_end { raw.push(rx[i]) }
+
+        let method = http.method_name(head.method)
+        let request = Request.build(method, target, move headers, move raw)
+        let res = h.app.handle(mut request)
+
+        for i in 0..res.saves.len() {
+            h.pending.push(Save { path: res.saves[i].path.clone(), data: res.saves[i].data.clone() })
+        }
+        let reply = http.Response.bytes(res.code, res.body.clone()).with_content_type(res.content_type)
+        for i in 0..res.headers.len() {
+            reply = http.Response.with_added_header(move reply, res.headers[i].0, res.headers[i].1)
+        }
+        let mode: http.BodyMode = if method == "HEAD" { .HeadOnly } else { .Full }
+        http.write_response(mut tx, move reply, date, close, mode)
+    }
+}
+
+priv fn write_saves(mut pending: Vec<Save>) needs { std.sys.Fs, std.sys.Stdio } {
+    for i in 0..pending.len() {
+        let path = pending[i].path.clone()
+        try {
+            let dir = std.path.parent(path) ?? ""
+            if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
+            std.sys.Fs.write(path, pending[i].data.clone())?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("slark: could not save $path"),
+        }
+    }
+    pending.clear()
+}
+
+/// Serves the app on `port`, on this machine only unless `addr` is `http.ANY_ADDR`. Runs until
+/// the process stops. One thread serves every connection, so a slow handler delays the others.
+pub fn App.listen<S>(move app: App<S>, port: u16, addr: u32 = http.LOOPBACK)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let listener = http.listen_on(addr, port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let config = http.Config { max_body: app.max_body }
+    let reactor = http.Reactor.open(config, raw, 1024)?
+    defer reactor.close_sockets(sockets)
+    let engine = Engine { app }
+    let date = http.DateCache.new()
+    let ms = std.sys.Clock.now() / 1_000_000
+    std.sys.Stdio.eprintln("slark listening on port $port")
+    while !std.tasks.scope_cancelled() {
+        reactor.wait(ms)?
+        let now = date.now()
+        reactor.dispatch_with_sockets(sockets, mut engine, now)?
+        write_saves(mut engine.pending)
+        ms = now.ms
+    }
+}

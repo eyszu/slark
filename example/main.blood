@@ -1,0 +1,97 @@
+namespace example
+
+struct Store { todos: Vec<str> = [] }
+
+@derive(std.Json)
+struct NewTodo { title: str }
+
+@derive(std.Json)
+struct Uploaded { field: str, saved_as: str, size: u64, content_type: str }
+
+fn powered_by(mut req: slark.Request, mut res: slark.Response, mut db: Store) {
+    res.set("X-Powered-By", "slark")
+    res.next()
+}
+
+fn home(mut req: slark.Request, mut res: slark.Response, mut db: Store) {
+    res.send("""
+        <h1>slark</h1>
+        <form method="post" action="/upload" enctype="multipart/form-data">
+          <input name="title" placeholder="title">
+          <input type="file" name="docs" multiple>
+          <button>Upload</button>
+        </form>
+        """)
+}
+
+fn upload(mut req: slark.Request, mut res: slark.Response, mut db: Store) {
+    if req.files.is_empty() {
+        res.fail(400, "no file uploaded")
+        return
+    }
+    let done: Vec<Uploaded> = []
+    for i in 0..req.files.len() {
+        // Never build a path from the client's filename without safe_name().
+        let name = req.files[i].safe_name()
+        let path = "uploads/$name"
+        res.save(path, req.files[i].data.clone())
+        done.push(Uploaded {
+            field: req.files[i].field.clone(),
+            saved_as: path.clone(),
+            size: req.files[i].size(),
+            content_type: req.files[i].content_type.clone(),
+        })
+    }
+    res.status(201)
+    res.json(done)
+}
+
+fn list_todos(mut req: slark.Request, mut res: slark.Response, mut db: Store) {
+    res.json(db.todos)
+}
+
+fn add_todo(mut req: slark.Request, mut res: slark.Response, mut db: Store) {
+    try {
+        let todo = req.json<NewTodo>()?
+        db.todos.push(todo.title.clone())
+        res.status(201)
+        res.json(todo)
+    } catch {
+        std.json.Bad { .. } => res.fail(400, "invalid JSON"),
+    }
+}
+
+fn hello(mut req: slark.Request, mut res: slark.Response, mut db: Store) {
+    let who = req.param("name") ?? "world"
+    let punct = req.query("punct") ?? "!"
+    res.type("text/plain; charset=utf-8")
+    res.send("hello $who$punct")
+}
+
+fn errors(mut req: slark.Request, mut res: slark.Response, mut db: Store) {
+    let message = res.error.clone()
+    res.type("text/plain; charset=utf-8")
+    res.send("error ${res.code}: $message")
+}
+
+fn build_app() -> slark.App<Store> {
+    let app = slark.new(Store {})
+    app.use(powered_by)
+    app.get("/", home)
+    app.get("/hello/:name", hello)
+    app.post("/upload", upload)
+
+    let api = slark.new(Store {})
+    api.get("/todos", list_todos)
+    api.post("/todos", add_todo)
+    app.mount("/api", api)
+
+    app.on_error(errors)
+    app
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        build_app().listen(3000)?
+    }
+}

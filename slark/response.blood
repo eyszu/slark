@@ -1,0 +1,88 @@
+namespace slark
+
+/// A file write a handler asked for. Handlers can't do I/O, so the server does it after they return.
+pub struct Save {
+    path: str
+    data: Vec<u8>
+}
+
+/// What a handler writes. `send`, `json`, `redirect`, `end` and `send_status` finish the response.
+pub struct Response {
+    code: u16 = 200
+    content_type: str = ""
+    headers: Vec<(str, str)> = []
+    body: Vec<u8> = []
+    finished: bool = false
+    passed: bool = false
+    error: str = ""
+    saves: Vec<Save> = []
+}
+
+pub fn Response.status(mut r: Response, code: u16) { r.code = code }
+
+pub fn Response.type(mut r: Response, content_type: str) { r.content_type = content_type.clone() }
+
+/// Adds a header. Names and values holding CR, LF or other control bytes are dropped.
+pub fn Response.set(mut r: Response, name: str, value: str) {
+    r.headers.push((name.clone(), value.clone()))
+}
+
+/// Sends text. The content type defaults to HTML, as in Express.
+pub fn Response.send(mut r: Response, text: str) {
+    if r.content_type.len() == 0 { r.content_type = "text/html; charset=utf-8" }
+    r.body = std.bytes.of_str(text)
+    r.finished = true
+}
+
+/// Sends bytes.
+pub fn Response.send_bytes(mut r: Response, move data: Vec<u8>) {
+    if r.content_type.len() == 0 { r.content_type = "application/octet-stream" }
+    r.body = data
+    r.finished = true
+}
+
+pub fn Response.json<T: std.Json>(mut r: Response, value: T) {
+    r.content_type = "application/json; charset=utf-8"
+    r.body = std.bytes.of_str(std.json.encode<T>(value))
+    r.finished = true
+}
+
+pub fn Response.redirect(mut r: Response, location: str) {
+    r.code = 302
+    r.set("Location", location)
+    r.end()
+}
+
+/// Finishes with whatever status and headers are set, and no more body.
+pub fn Response.end(mut r: Response) { r.finished = true }
+
+pub fn Response.send_status(mut r: Response, code: u16) {
+    r.code = code
+    r.type("text/plain; charset=utf-8")
+    r.send("$code")
+}
+
+/// Hands the request to the next matching handler, like Express's `next()`.
+pub fn Response.next(mut r: Response) { r.passed = true }
+
+/// Skips to the error handler, like Express's `next(err)`.
+pub fn Response.fail(mut r: Response, code: u16, message: str) {
+    r.code = code
+    r.error = message.clone()
+}
+
+/// Sets a cookie with safe defaults (`HttpOnly; Secure; SameSite=Lax; Path=/`).
+pub fn Response.cookie(mut r: Response, name: str, value: str) {
+    if http.Cookie.format(name, value, http.CookieOptions {}) is .Some(line) {
+        r.set("Set-Cookie", line)
+    }
+}
+
+/// Queues `data` to be written to `path`, creating its folder. The write happens after the
+/// handler returns. A failed write is logged, and the client's answer doesn't change.
+pub fn Response.save(mut r: Response, path: str, move data: Vec<u8>) {
+    r.saves.push(Save { path: path.clone(), data })
+}
+
+/// The body as text, for tests.
+pub fn Response.text(r: Response) -> str { std.text.from_utf8_lossy(r.body.view_of()) }

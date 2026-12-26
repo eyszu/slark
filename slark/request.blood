@@ -1,0 +1,100 @@
+namespace slark
+
+/// What a handler reads. Names are matched as sent, except header names (any case).
+pub struct Request {
+    method: str
+    /// The path without the query string, still percent-encoded.
+    path: str
+    /// The query string without `?`.
+    query_string: str
+    /// Header lines as `(name, value)`.
+    headers: Vec<(str, str)>
+    /// The raw body bytes.
+    raw: Vec<u8>
+    params: Vec<(str, str)> = []
+    queries: Vec<(str, str)> = []
+    /// Fields of an urlencoded or multipart body.
+    fields: Vec<(str, str)> = []
+    /// Uploaded files of a multipart body, in the order sent.
+    files: Vec<File> = []
+    /// Values middleware hands to later handlers, like Express's `res.locals`.
+    locals: Vec<(str, str)> = []
+}
+
+priv fn lookup(pairs: [(str, str)], key: str) -> Option<str> {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key { return .Some(pairs[i].1.clone()) }
+    }
+    .None
+}
+
+/// Route parameter, as in `/users/:id`.
+pub fn Request.param(r: Request, name: str) -> Option<str> { lookup(r.params.view_of(), name) }
+
+/// Query string value.
+pub fn Request.query(r: Request, name: str) -> Option<str> { lookup(r.queries.view_of(), name) }
+
+/// Body field of an urlencoded or multipart form.
+pub fn Request.field(r: Request, name: str) -> Option<str> { lookup(r.fields.view_of(), name) }
+
+pub fn Request.local(r: Request, name: str) -> Option<str> { lookup(r.locals.view_of(), name) }
+
+pub fn Request.set_local(mut r: Request, name: str, value: str) {
+    r.locals.push((name.clone(), value.clone()))
+}
+
+/// The first header called `name`, in any case.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    for i in 0..r.headers.len() {
+        if std.text.eq_ignore_ascii_case(r.headers[i].0, name) { return .Some(r.headers[i].1.clone()) }
+    }
+    .None
+}
+
+pub fn Request.cookie(r: Request, name: str) -> Option<str> {
+    let .Some(line) = r.header("cookie") else { return .None }
+    http.Cookie.get(line, name)
+}
+
+/// The first uploaded file of form field `field`.
+pub fn Request.file(r: Request, field: str) -> Option<File> {
+    for i in 0..r.files.len() {
+        if r.files[i].field == field { return .Some(r.files[i].clone()) }
+    }
+    .None
+}
+
+/// The body as text (bytes that aren't UTF-8 are replaced).
+pub fn Request.text(r: Request) -> str { std.text.from_utf8_lossy(r.raw.view_of()) }
+
+/// Decodes a JSON body.
+pub fn Request.json<T: std.Json>(r: Request) -> T fails { std.json.Bad } {
+    let body = r.text()
+    std.json.decode<T>(body)?
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// Decodes `%XX`. A `+` stays a `+`, as it should in a path. Bad escapes are kept as sent.
+pub fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' && i + 2 < s.len() {
+            if hex_value(s.byte(i + 1)) is .Some(hi) && hex_value(s.byte(i + 2)) is .Some(lo) {
+                out.push_byte(hi * 16 + lo)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

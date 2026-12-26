@@ -1,0 +1,9 @@
+Package {
+    name: "example"
+    entry: "example.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "slark", source: .Path { path: "../slark" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+    grants: []
+}
