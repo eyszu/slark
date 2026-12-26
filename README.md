@@ -1,6 +1,6 @@
 # slark
 
-An web microframework for [Blood](https://github.com/anomalyco/blood)
+A web microframework for [Blood](https://github.com/anomalyco/blood) inspired by EspressJS
 
 Built and tested with **Blood 0.0.23** on Linux x86-64.
 It sits on Blood's `pkg/http` server.
