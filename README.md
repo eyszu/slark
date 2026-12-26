@@ -1,3 +1,5 @@
+<img width="350" height="262" alt="Serrated Warblade at Sunset" src="https://github.com/user-attachments/assets/d30c0aa9-e8ef-4750-b36a-fe91d322435e" />
+
 # slark
 
 A web microframework for [Blood](https://github.com/anomalyco/blood) inspired by EspressJS
