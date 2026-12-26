@@ -1,7 +1,8 @@
 # slark
 
-A web microframework for [Blood](https://github.com/anomalyco/blood), with
-`multipart/form-data` uploads. Built and tested with **Blood 0.0.23** on Linux x86-64.
+An web microframework for [Blood](https://github.com/anomalyco/blood)
+
+Built and tested with **Blood 0.0.23** on Linux x86-64.
 It sits on Blood's `pkg/http` server.
 
 > Blood is early pre-alpha and breaks compatibility between releases, so this pins 0.0.23.
@@ -36,9 +37,9 @@ pub fn main() fails { std.sys.IoError } {
 }
 ```
 
-## Express to slark
+## ExpressJS to slark
 
-| Express | slark |
+| ExpressJS | slark |
 |---|---|
 | `express()` | `slark.new(state)` |
 | `app.get/post/put/patch/delete/all` | same names |
@@ -81,7 +82,7 @@ Set limits before `listen`:
 | `app.limits.max_parts` | 100 | 413 |
 | `app.limits.max_part_header` | 8 KiB | 431 |
 
-## Where it differs from Express
+## Where it differs from ExpressJS
 
 - **Handlers are named functions (or closures that capture nothing) and can't do I/O.** Blood
   doesn't let a stored function capture variables or use services. Keep data in the app's
